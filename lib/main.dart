@@ -24,10 +24,7 @@ import 'services/usb_sensor/usb_sensor_hub.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await dotenv.load(fileName: '.env');
-  debugPrint(
-    'BUILD MARKER: place-search logging v1, '
-    'GOOGLE_PLACES_KEY ${(dotenv.env['GOOGLE_PLACES_KEY'] ?? '').isEmpty ? 'EMPTY' : 'set'}',
-  );
+  debugPrint('BUILD MARKER: place-search via places-search Edge Function');
 
   await Supabase.initialize(
     url: dotenv.env['SUPABASE_URL']!,

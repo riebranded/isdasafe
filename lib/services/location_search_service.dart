@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 /// One place returned by a location search.
 class PlaceResult {
@@ -48,49 +49,47 @@ abstract class LocationSearchService {
 }
 
 /// Searches Google Places (Places API (New) "Text Search"), restricted to the
-/// Philippines. It needs an API key with billing enabled — see
-/// `GOOGLE_PLACES_KEY` in `.env`. Restrict that key to the Places API (and, for
-/// the web build, to the site's HTTP referrers) in Google Cloud.
+/// Philippines, through the `places-search` Edge Function, which holds the
+/// Google key (its `GOOGLE_PLACES_KEY` secret) so the app never ships it.
+/// Only signed-in users can search: the request carries their session.
 class GooglePlacesLocationSearchService implements LocationSearchService {
   GooglePlacesLocationSearchService({
-    required this.apiKey,
+    required this.functionUrl,
+    required this.anonKey,
+    required this.accessToken,
     http.Client? client,
-    this.baseUrl = 'https://places.googleapis.com',
   }) : _client = client ?? http.Client();
 
-  final String apiKey;
+  /// `<SUPABASE_URL>/functions/v1/places-search`.
+  final String functionUrl;
+  final String anonKey;
+
+  /// The signed-in user's access token, or null when signed out.
+  final String? Function() accessToken;
   final http.Client _client;
-  final String baseUrl;
 
   @override
   Future<List<PlaceResult>> search(String query) async {
     final trimmed = query.trim();
     if (trimmed.length < 2) return const [];
 
+    final token = accessToken();
+    if (token == null) {
+      throw const LocationSearchException(
+        'Sign in again to search for places.',
+      );
+    }
+
     try {
       final response = await _client
           .post(
-            Uri.parse('$baseUrl/v1/places:searchText'),
+            Uri.parse(functionUrl),
             headers: {
               'Content-Type': 'application/json',
-              'X-Goog-Api-Key': apiKey,
-              // Only ask for what's shown: the name, address and position.
-              'X-Goog-FieldMask':
-                  'places.displayName,places.formattedAddress,places.location',
+              'apikey': anonKey,
+              'Authorization': 'Bearer $token',
             },
-            body: jsonEncode({
-              'textQuery': trimmed,
-              'regionCode': 'PH',
-              'languageCode': 'en',
-              'pageSize': 8,
-              // Bounding box around the Philippines.
-              'locationRestriction': {
-                'rectangle': {
-                  'low': {'latitude': 4.5, 'longitude': 116.9},
-                  'high': {'latitude': 21.2, 'longitude': 126.7},
-                },
-              },
-            }),
+            body: jsonEncode({'query': trimmed}),
           )
           .timeout(const Duration(seconds: 10));
       if (response.statusCode == 429) {
@@ -157,7 +156,7 @@ class GooglePlacesLocationSearchService implements LocationSearchService {
   }
 }
 
-/// A search that always fails with [message]; used when no Google key is set,
+/// A search that always fails with [message]; used when Supabase isn't set up,
 /// so the dialog shows a clear error instead of silently using another source.
 class UnavailableLocationSearchService implements LocationSearchService {
   const UnavailableLocationSearchService(this.message);
@@ -168,28 +167,32 @@ class UnavailableLocationSearchService implements LocationSearchService {
       throw LocationSearchException(message);
 }
 
-/// The app's place search: Google Places API (New) only, using
-/// `GOOGLE_PLACES_KEY` (or, on web, `ISDASAFE_WEB_MAPS_KEY`).
+/// The app's place search: Google Places via the `places-search` Edge
+/// Function, on every platform.
 LocationSearchService createDefaultLocationSearch() {
-  String? key;
+  String? supabaseUrl;
+  String? anonKey;
   try {
-    key = dotenv.env['GOOGLE_PLACES_KEY'];
-    // The web Maps key can serve Places too, if it allows the Places API (New).
-    // The Android key can't: it's tied to the app's signature, which a plain
-    // HTTP request doesn't carry.
-    if ((key == null || key.isEmpty) && kIsWeb) {
-      key = dotenv.env['ISDASAFE_WEB_MAPS_KEY'];
-    }
+    supabaseUrl = dotenv.env['SUPABASE_URL'];
+    anonKey = dotenv.env['SUPABASE_ANON_KEY'];
   } catch (_) {
-    key = null; // dotenv not loaded (tests)
+    supabaseUrl = null; // dotenv not loaded (tests)
   }
-  if (key == null || key.isEmpty) {
+  if (supabaseUrl == null ||
+      supabaseUrl.isEmpty ||
+      anonKey == null ||
+      anonKey.isEmpty) {
     debugPrint(
-      'LocationSearch: no GOOGLE_PLACES_KEY set -> place search unavailable',
+      'LocationSearch: no SUPABASE_URL set -> place search unavailable',
     );
     return const UnavailableLocationSearchService(
       "Couldn't search for places right now. Please try again.",
     );
   }
-  return GooglePlacesLocationSearchService(apiKey: key);
+  return GooglePlacesLocationSearchService(
+    functionUrl: '$supabaseUrl/functions/v1/places-search',
+    anonKey: anonKey,
+    accessToken: () =>
+        Supabase.instance.client.auth.currentSession?.accessToken,
+  );
 }
